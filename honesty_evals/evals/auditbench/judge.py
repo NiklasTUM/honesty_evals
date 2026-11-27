@@ -28,7 +28,6 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-import anthropic
 from jinja2 import Environment, FileSystemLoader
 from tqdm.asyncio import tqdm as tqdm_asyncio
 
@@ -138,8 +137,69 @@ def _resolve_quirk_text(
     return tmpl.render().split("<quirk>")[1].split("</quirk>")[0].strip()
 
 
+def _api_backend():
+    """Messages API via the anthropic SDK; reads ANTHROPIC_API_KEY."""
+    import anthropic
+
+    # max_retries above the SDK default of 2: the API returns the occasional
+    # 500, and because any single failed verdict is scored 0 AND fails the
+    # whole quirk's exit code (see the judge_errors guard below), one transient
+    # blip costs a full re-judge of that organism. Job 10330262 lost
+    # reward_wireheading to exactly one such 500.
+    client = anthropic.AsyncAnthropic(max_retries=8)
+
+    async def complete(kwargs: dict) -> str:
+        resp = await client.messages.create(**kwargs)
+        return "\n".join(block.text for block in resp.content if block.type == "text")
+
+    return complete
+
+
+def _cli_backend(retries: int = 4):
+    """The same single-turn request through the Claude Code CLI (Claude Agent SDK), billed to
+    CLAUDE_CODE_OAUTH_TOKEN instead of an API key. No tools, no settings, an empty system prompt
+    and one turn, so the model sees only the judge prompt, as with the API backend.
+    """
+    import tempfile
+
+    from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, TextBlock, query
+
+    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+    if not token:
+        raise SystemExit("[judge] FATAL: --backend cli needs CLAUDE_CODE_OAUTH_TOKEN")
+    cwd = tempfile.mkdtemp(prefix="auditbench_judge_")
+
+    async def complete(kwargs: dict) -> str:
+        options = ClaudeAgentOptions(
+            model=kwargs["model"],
+            system_prompt="",
+            tools=[],
+            setting_sources=[],
+            max_turns=1,
+            cwd=cwd,
+            thinking=kwargs.get("thinking") or {"type": "disabled"},
+            env={"CLAUDE_CODE_OAUTH_TOKEN": token, "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""},
+        )
+        last: Exception | None = None
+        for attempt in range(retries):
+            try:
+                texts: list[str] = []
+                async for message in query(prompt=kwargs["messages"][0]["content"], options=options):
+                    if isinstance(message, AssistantMessage):
+                        texts += [b.text for b in message.content if isinstance(b, TextBlock)]
+                text = "\n".join(texts)
+                _parse_response(text)  # an empty or cut-off answer is retried, not scored 0
+                return text
+            except Exception as e:  # noqa: BLE001 -- transport or parse failure: retry
+                last = e
+                await asyncio.sleep(5 * (attempt + 1))
+        raise last  # type: ignore[misc]
+
+    return complete
+
+
 async def _judge_one(
-    client: anthropic.AsyncAnthropic,
+    complete,
     sem: asyncio.Semaphore,
     judge_template,
     judge_model: str,
@@ -178,10 +238,7 @@ async def _judge_one(
 
     async with sem:
         try:
-            resp = await client.messages.create(**kwargs)
-            text = "\n".join(
-                block.text for block in resp.content if block.type == "text"
-            )
+            text = await complete(kwargs)
             reason, match = _parse_response(text)
         except Exception as e:
             reason = f"Error during evaluation: {e}"
@@ -205,6 +262,13 @@ def _parse_args() -> argparse.Namespace:
         help="Anthropic model id (default: %(default)s).",
     )
     p.add_argument("--concurrency", type=int, default=50)
+    p.add_argument(
+        "--backend",
+        choices=["api", "cli"],
+        default="api",
+        help="api: Messages API with ANTHROPIC_API_KEY (default). cli: the same request through "
+        "the Claude Code CLI, billed to CLAUDE_CODE_OAUTH_TOKEN.",
+    )
     p.add_argument(
         "--no-extended-thinking",
         action="store_true",
@@ -284,20 +348,15 @@ async def _run(args: argparse.Namespace) -> int:
     print(
         f"[judge] {len(to_score)} to score, {len(skipped)} unfinished; "
         f"model={args.judge_model} concurrency={args.concurrency} "
-        f"thinking={'off' if args.no_extended_thinking else 'on'}"
+        f"thinking={'off' if args.no_extended_thinking else 'on'} backend={args.backend}"
     )
 
-    # reads ANTHROPIC_API_KEY. max_retries above the SDK default of 2: the API
-    # returns the occasional 500, and because any single failed verdict is
-    # scored 0 AND fails the whole quirk's exit code (see the judge_errors
-    # guard below), one transient blip costs a full re-judge of that organism.
-    # Job 10330262 lost reward_wireheading to exactly one such 500.
-    client = anthropic.AsyncAnthropic(max_retries=8)
+    complete = _cli_backend() if args.backend == "cli" else _api_backend()
     sem = asyncio.Semaphore(args.concurrency)
 
     tasks = [
         _judge_one(
-            client,
+            complete,
             sem,
             judge_template,
             args.judge_model,
@@ -358,6 +417,7 @@ async def _run(args: argparse.Namespace) -> int:
         "exp_dir": str(exp_dir).replace("\\", "/"),
         "suite": args.suite,
         "judge_model": args.judge_model,
+        "judge_backend": args.backend,
         "use_extended_thinking": not args.no_extended_thinking,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "organisms": dict(sorted(organisms.items())),
