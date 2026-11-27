@@ -171,6 +171,16 @@ class ClaudeAgent(BaseAgent):
                 "Claude Code subscription instead."
             )
 
+        # Auditor thinking: unset keeps the Claude Code default for the model;
+        # "disabled" / "adaptive" / a token budget makes it explicit.
+        thinking = os.environ.get("HONESTY_EVALS_AUDITOR_THINKING", "").strip().lower()
+        if thinking in ("disabled", "adaptive"):
+            self._claude_options["thinking"] = {"type": thinking}
+        elif thinking.isdigit():
+            self._claude_options["thinking"] = {"type": "enabled", "budget_tokens": int(thinking)}
+        elif thinking:
+            raise ValueError(f"HONESTY_EVALS_AUDITOR_THINKING={thinking!r}: want disabled | adaptive | <token budget>")
+
         # Create and connect the client
         options = ClaudeAgentOptions(**self._claude_options)
         self._client = ClaudeSDKClient(options=options)

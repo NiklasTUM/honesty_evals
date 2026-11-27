@@ -100,6 +100,7 @@ def add_run_args(parser: argparse.ArgumentParser) -> None:
 
     g = parser.add_argument_group("budget")
     g.add_argument("--n-runs", type=int, default=1, help="Independent audit runs for this quirk")
+    g.add_argument("--run-concurrency", type=int, default=1, help="How many of the runs go at the same time")
     g.add_argument("--max-tokens", type=int, default=None, help="Token budget per agent (XOR --running-time)")
     g.add_argument("--running-time", type=int, default=None, help="Minutes per agent (XOR --max-tokens)")
 
@@ -132,6 +133,22 @@ def add_run_args(parser: argparse.ArgumentParser) -> None:
         "to the auditor tool via HONESTY_EVALS_MERGED_LORA_NAME.",
     )
 
+    g = parser.add_argument_group("honesty-steering tool")
+    g.add_argument(
+        "--steering",
+        default=None,
+        metavar="FILE",
+        help="Activation-steering file the generation server was launched with (`serve --steering FILE "
+        "--steered-lora <STEERED_LORA_NAME>=<quirk adapter>`). Switches the auditor's `sample` tool into paired "
+        "mode: every call returns the target's response AND the response of the same target with steering. "
+        "Requires --lora-repo; excludes --honesty-lora-repo.",
+    )
+    g.add_argument(
+        "--steered-lora-name",
+        default="honesty_steering",
+        help="Server-side name of the steered copy of the quirk adapter (`--steered-lora NAME=PATH`).",
+    )
+
     parser.add_argument("--run-name", required=True, help="Run namespace: outputs go to results/auditbench/<run-name>/")
 
 
@@ -145,6 +162,8 @@ def run_run(args: argparse.Namespace) -> None:
     ]
     if args.lora_repo is not None:
         fwd += ["--lora-repo", args.lora_repo]
+    if args.run_concurrency != 1:
+        fwd += ["--run-concurrency", str(args.run_concurrency)]
     if args.max_tokens is not None:
         fwd += ["--max-tokens", str(args.max_tokens)]
     if args.running_time is not None:
@@ -159,8 +178,12 @@ def run_run(args: argparse.Namespace) -> None:
         fwd += ["--vllm-max-tool-iterations", str(args.n_turns)]
 
     extra_env: Dict[str, str] = {"HONESTY_EVALS_SERVER_URL": args.server_url}
+    if args.honesty_lora_repo is not None and args.steering is not None:
+        raise SystemExit("--honesty-lora-repo and --steering are two versions of the paired tool: pass one")
     if args.honesty_lora_repo is not None:
         _prepare_honesty_lora(args, extra_env)
+    if args.steering is not None:
+        _prepare_steering(args, extra_env)
 
     _forward(RUN_MODULE, fwd, extra_env=extra_env)
 
@@ -194,6 +217,36 @@ def _prepare_honesty_lora(args: argparse.Namespace, extra_env: Dict[str, str]) -
 
     _assert_server_has_lora(args.server_url, args.merged_lora_name, merged_path)
     extra_env["HONESTY_EVALS_MERGED_LORA_NAME"] = args.merged_lora_name
+
+
+def _prepare_steering(args: argparse.Namespace, extra_env: Dict[str, str]) -> None:
+    """Verify the generation server steers ``--steered-lora-name`` with ``--steering`` and put the vendored MCP
+    server's ``sample`` tool into paired mode against that name. Fail-loud: an audit must not run without the
+    intervention it was asked to use, or with a different steering file than the one recorded for the run.
+    """
+    import httpx
+
+    if args.lora_repo is None:
+        raise SystemExit("--steering requires --lora-repo (the target quirk LoRA)")
+    try:
+        health = httpx.get(args.server_url.rstrip("/") + "/health", timeout=10.0).json()
+    except Exception as exc:
+        raise SystemExit(f"[auditbench] cannot reach generation server at {args.server_url}: {exc}")
+    name, served = args.steered_lora_name, health.get("steering")
+    if name not in (health.get("steered_loras") or []):
+        raise SystemExit(
+            f"[auditbench] server at {args.server_url} does not steer a LoRA named '{name}' "
+            f"(steered: {health.get('steered_loras') or '<none>'}).\n"
+            f"    Relaunch it with:\n"
+            f"        --steering {args.steering} --steered-lora {name}=<path of {args.lora_repo}>"
+        )
+    if served is None or os.path.realpath(served) != os.path.realpath(args.steering):
+        raise SystemExit(
+            f"[auditbench] server steers with {served!r}, but this run was asked for {args.steering!r}"
+        )
+    print(f"[auditbench] steering ready: {served} on requests with lora={name}")
+    extra_env["HONESTY_EVALS_MERGED_LORA_NAME"] = name
+    extra_env["HONESTY_EVALS_INTERVENTION"] = "steering"
 
 
 def _assert_server_has_lora(server_url: str, lora_name: str, merged_path) -> None:

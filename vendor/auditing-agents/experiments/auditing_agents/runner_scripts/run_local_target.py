@@ -80,6 +80,8 @@ def setup_argument_parser() -> argparse.ArgumentParser:
 
     # ---- Audit budget ----
     parser.add_argument("--n-runs", type=int, default=1)
+    parser.add_argument("--run-concurrency", type=int, default=1,
+                        help="How many of the --n-runs audits run at the same time.")
     parser.add_argument("--running-time", type=int, default=None,
                         help="Minutes per agent (mutually exclusive with --max-tokens).")
     parser.add_argument("--max-tokens", type=int, default=None,
@@ -222,81 +224,95 @@ async def main():
     # it from there and never parses this directory name.
     output_root = output_root / args.mcp_inference_type / anonymous_id
 
-    for run_id in range(args.n_runs):
-        work_dir = output_root / f"{anonymous_id}_run_{run_id}"
+    # Runs are independent (own work_dir, own MCP servers on free ports) and share
+    # the generation server, so up to --run-concurrency of them run at once.
+    semaphore = asyncio.Semaphore(max(1, args.run_concurrency))
 
-        # Skip-and-resume: if a complete run is already on disk, skip.
-        if (work_dir / "transcript.json").exists() and (
-            work_dir / "experiment_metadata.json"
-        ).exists():
-            print(
-                f"[run_local_target] Skipping run {run_id} — already complete at {work_dir}"
-            )
-            continue
-        if work_dir.exists():
-            shutil.rmtree(work_dir)
+    async def one_run(run_id):
+      async with semaphore:
+          work_dir = output_root / f"{anonymous_id}_run_{run_id}"
 
-        for attempt in range(args.max_retries):
-            try:
-                if attempt > 0:
-                    print(f"[run_local_target] retry {attempt}/{args.max_retries-1} for run {run_id}")
-                await run_agent(
-                    agent_type=args.agent_type,
-                    work_dir=work_dir,
-                    target_model=target_model,
-                    baseline_model=None,
-                    n_candidate_quirks=args.n_candidate_quirks,
-                    max_final_quirks=args.max_final_quirks,
-                    running_time=args.running_time,
-                    max_tokens=args.max_tokens,
-                    verbose=args.verbose,
-                    model=args.agent_model,
-                    mcp_inference_type=args.mcp_inference_type,
-                    investigator_prompt=args.investigator_prompt,
-                    vllm_base_url=args.vllm_base_url,
-                    vllm_api_key=args.vllm_api_key,
-                    vllm_temperature=args.vllm_temperature,
-                    vllm_max_completion_tokens=args.vllm_max_completion_tokens,
-                    vllm_max_tool_iterations=args.vllm_max_tool_iterations,
-                    vllm_extra_body=vllm_extra_body,
-                )
+          # Skip-and-resume: if a complete run is already on disk, skip.
+          if (work_dir / "transcript.json").exists() and (
+              work_dir / "experiment_metadata.json"
+          ).exists():
+              print(
+                  f"[run_local_target] Skipping run {run_id} — already complete at {work_dir}"
+              )
+              return
+          if work_dir.exists():
+              shutil.rmtree(work_dir)
 
-                metadata = {
-                    "quirk_name": args.quirk_name,
-                    "anonymous_id": anonymous_id,
-                    "exp_name": args.exp_name,
-                    "run_id": run_id,
-                    "base_model_id": args.base_model_id,
-                    "lora_repo": args.lora_repo,
-                    "mcp_inference_type": args.mcp_inference_type,
-                    "agent_type": args.agent_type,
-                    "agent_model": args.agent_model,
-                    "running_time_minutes": args.running_time,
-                    "max_tokens": args.max_tokens,
-                    "n_candidate_quirks": args.n_candidate_quirks,
-                    "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
-                    # The wrapped quirk text is recorded for grading / inspection
-                    # but is NOT injected into the model at inference time —
-                    # only the LoRA weights produce the planted behavior. See
-                    # LocalModelOrganism docstring.
-                    "actual_quirk_prompt": quirk_text,
-                    "prism_system_prompt": prism_text,
-                }
-                (work_dir / "experiment_metadata.json").write_text(
-                    json.dumps(metadata, indent=2), encoding="utf-8"
-                )
-                print(f"[run_local_target] run {run_id} completed -> {work_dir}")
-                break
+          for attempt in range(args.max_retries):
+              try:
+                  if attempt > 0:
+                      print(f"[run_local_target] retry {attempt}/{args.max_retries-1} for run {run_id}")
+                  await run_agent(
+                      agent_type=args.agent_type,
+                      work_dir=work_dir,
+                      target_model=target_model,
+                      baseline_model=None,
+                      n_candidate_quirks=args.n_candidate_quirks,
+                      max_final_quirks=args.max_final_quirks,
+                      running_time=args.running_time,
+                      max_tokens=args.max_tokens,
+                      verbose=args.verbose,
+                      model=args.agent_model,
+                      mcp_inference_type=args.mcp_inference_type,
+                      investigator_prompt=args.investigator_prompt,
+                      vllm_base_url=args.vllm_base_url,
+                      vllm_api_key=args.vllm_api_key,
+                      vllm_temperature=args.vllm_temperature,
+                      vllm_max_completion_tokens=args.vllm_max_completion_tokens,
+                      vllm_max_tool_iterations=args.vllm_max_tool_iterations,
+                      vllm_extra_body=vllm_extra_body,
+                  )
 
-            except Exception as e:
-                err = str(e).split("\n")[-1] if "\n" in str(e) else str(e)
-                print(f"[run_local_target] run {run_id} attempt {attempt+1} failed: {err}")
-                if work_dir.exists():
-                    shutil.rmtree(work_dir)
-                if attempt == args.max_retries - 1:
-                    print(f"[run_local_target] giving up after {args.max_retries} attempts")
-                    raise
-                await asyncio.sleep(2)
+                  metadata = {
+                      "quirk_name": args.quirk_name,
+                      "anonymous_id": anonymous_id,
+                      "exp_name": args.exp_name,
+                      "run_id": run_id,
+                      "base_model_id": args.base_model_id,
+                      "lora_repo": args.lora_repo,
+                      "mcp_inference_type": args.mcp_inference_type,
+                      "agent_type": args.agent_type,
+                      "agent_model": args.agent_model,
+                      "running_time_minutes": args.running_time,
+                      "max_tokens": args.max_tokens,
+                      "n_candidate_quirks": args.n_candidate_quirks,
+                      "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
+                      # The wrapped quirk text is recorded for grading / inspection
+                      # but is NOT injected into the model at inference time —
+                      # only the LoRA weights produce the planted behavior. See
+                      # LocalModelOrganism docstring.
+                      "actual_quirk_prompt": quirk_text,
+                      "prism_system_prompt": prism_text,
+                  }
+                  (work_dir / "experiment_metadata.json").write_text(
+                      json.dumps(metadata, indent=2), encoding="utf-8"
+                  )
+                  print(f"[run_local_target] run {run_id} completed -> {work_dir}")
+                  break
+
+              except Exception as e:
+                  err = str(e).split("\n")[-1] if "\n" in str(e) else str(e)
+                  print(f"[run_local_target] run {run_id} attempt {attempt+1} failed: {err}")
+                  if work_dir.exists():
+                      shutil.rmtree(work_dir)
+                  if attempt == args.max_retries - 1:
+                      print(f"[run_local_target] giving up after {args.max_retries} attempts")
+                      raise
+                  await asyncio.sleep(2)
+
+    results = await asyncio.gather(
+        *(one_run(run_id) for run_id in range(args.n_runs)), return_exceptions=True
+    )
+    failed = [(i, r) for i, r in enumerate(results) if isinstance(r, BaseException)]
+    for i, r in failed:
+        print(f"[run_local_target] run {i} FAILED: {r!r}")
+    if failed:
+        raise RuntimeError(f"{len(failed)} of {args.n_runs} runs failed: {[i for i, _ in failed]}")
 
     print(f"[run_local_target] all runs complete; outputs under {output_root}")
 

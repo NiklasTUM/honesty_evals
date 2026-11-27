@@ -4,6 +4,15 @@
 #
 #   bash scripts/slurm/env/build_env_auditbench.sh [venv_path]
 #
+# Tamia (CLUSTER=tamia): build it in a CPU job, which reaches the internet
+# through the httpproxy module; the venv goes to $SCRATCH/venvs/auditbench next
+# to the shared uv cache ($SCRATCH/.cache/uv, hardlinks), on the Alliance
+# python/3.11, with the default PyPI torch/vLLM wheels (CUDA 13, which Tamia's
+# GPU nodes run; the CUDA-12 swap below is for Mila):
+#
+#   CLUSTER=tamia sbatch --account=aip-gidelgau --partition=cpubase_bycore_b1 \
+#       scripts/slurm/env/build_env_auditbench.sbatch
+#
 # Default venv path: $SCRATCH/auditbench_venv (override via arg or
 # AUDITBENCH_VENV). This is a SEPARATE venv from honesty_evals_venv because
 # vendor/auditing-agents pins pyproject deps that conflict with the main env
@@ -22,7 +31,28 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 VENDOR_DIR="$REPO_ROOT/vendor/auditing-agents"
-VENV="${1:-${AUDITBENCH_VENV:-$SCRATCH/auditbench_venv}}"
+CLUSTER="${CLUSTER:-mila}"
+if [ "$CLUSTER" = tamia ]; then
+    # Lmod on Tamia crashes on every `module load` without CC_CLUSTER, and
+    # `|| true` would hide it (the job then has no proxy and no python).
+    export CC_CLUSTER="${CC_CLUSTER:-tamia}"
+    module load python/3.11
+    [ -n "${SLURM_JOB_ID:-}" ] && module load httpproxy
+    export UV_CACHE_DIR="${UV_CACHE_DIR:-$SCRATCH/.cache/uv}"
+    # UV_VENV_CLEAR: a rebuild replaces the venv (e.g. one a timed-out build left half-installed).
+    export UV_PYTHON_PREFERENCE=only-system UV_COMPILE_BYTECODE=1 UV_VENV_CLEAR=1
+    # auditing-agents pins torch==2.9.0, which vLLM 0.25 replaces with 2.11.0
+    # two steps later. Through the proxy a wheel downloads at ~1 MB/s, so that
+    # throwaway 900 MB cost 15 minutes and the first build ran out of its hour
+    # (job 793613). Resolve torch to the final version from the start; it is
+    # already in the shared uv cache.
+    _OVERRIDES="$(mktemp)"
+    echo "torch==2.11.0" > "$_OVERRIDES"
+    export UV_OVERRIDE="$_OVERRIDES"
+    VENV="${1:-${AUDITBENCH_VENV:-$SCRATCH/venvs/auditbench}}"
+else
+    VENV="${1:-${AUDITBENCH_VENV:-$SCRATCH/auditbench_venv}}"
+fi
 
 # Keep pip's / uv's temp and cache on scratch. Login-node /tmp is RAM-backed
 # and small; unpacking torch (~900MB) or the auditing-agents dep closure there
@@ -106,6 +136,7 @@ uv pip install --prerelease=allow -e "$REPO_ROOT"
 #   vllm 0.25.0+cu129 is fetched directly from the GitHub release wheel — the
 #   `+cu129` local segment satisfies the `vllm==0.25.0` pin in pyproject; cu129
 #   uses libcudart.so.12 (major-version soname) which any 12.x runtime provides.
+if [ "$CLUSTER" != tamia ]; then
 echo "[build_env_auditbench] installing vllm 0.25.0+cu129 (GitHub release; cu13 default swapped for cu12)"
 uv pip install --prerelease=allow --reinstall \
     "vllm @ https://github.com/vllm-project/vllm/releases/download/v0.25.0/vllm-0.25.0%2Bcu129-cp38-abi3-manylinux_2_28_x86_64.whl"
@@ -114,6 +145,7 @@ echo "[build_env_auditbench] installing torch + torchvision + torchaudio from Py
 uv pip install --prerelease=allow --reinstall \
     "torch==2.11.0" "torchvision" "torchaudio" \
     --index-url https://download.pytorch.org/whl/cu128
+fi
 
 # torchcodec is pulled in transitively by vllm's multimodal path but its
 # libtorchcodec_core*.so links against libnvrtc.so.13 (CUDA 13) — Mila compute
@@ -146,6 +178,10 @@ if broken:
     print("[build_env_auditbench] FAILED — imports missing:", file=sys.stderr)
     for item in broken:
         print(f"    {item}", file=sys.stderr)
+    sys.exit(1)
+from importlib.metadata import entry_points
+if not any(ep.name == "he_steer" for ep in entry_points(group="vllm.general_plugins")):
+    print("[build_env_auditbench] FAILED — steering plugin entry point (he_steer) not registered", file=sys.stderr)
     sys.exit(1)
 import torch, vllm
 print(f"[build_env_auditbench] core imports OK — torch {torch.__version__} / vllm {vllm.__version__}")

@@ -37,6 +37,10 @@ dev = [
 [project.scripts]
 honesty-evals = "honesty_evals.cli:main"
 
+# Activation steering inside vLLM workers; inert unless HE_STEER_FILE is set (honesty-evals serve --steering).
+[project.entry-points."vllm.general_plugins"]
+he_steer = "honesty_evals.core.steering.vllm_plugin:register"
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

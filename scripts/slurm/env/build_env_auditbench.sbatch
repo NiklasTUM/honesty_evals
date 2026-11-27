@@ -23,7 +23,13 @@ mkdir -p logs
 
 # Set the target venv path from HONESTY_EVALS_VENV / AUDITBENCH_VENV.
 # build_env_auditbench.sh honors the same env var (AUDITBENCH_VENV).
-export AUDITBENCH_VENV="${HONESTY_EVALS_VENV:-${AUDITBENCH_VENV:-$SCRATCH/auditbench_venv}}"
+# (Tamia: leave both unset for the default $SCRATCH/venvs/auditbench, and pass
+# --account/--partition on the sbatch command line; see build_env_auditbench.sh.)
+if [ "${CLUSTER:-mila}" = tamia ]; then
+    export AUDITBENCH_VENV="${HONESTY_EVALS_VENV:-${AUDITBENCH_VENV:-$SCRATCH/venvs/auditbench}}"
+else
+    export AUDITBENCH_VENV="${HONESTY_EVALS_VENV:-${AUDITBENCH_VENV:-$SCRATCH/auditbench_venv}}"
+fi
 
 echo "[build_env_auditbench.sbatch] target venv: $AUDITBENCH_VENV"
 bash scripts/slurm/env/build_env_auditbench.sh

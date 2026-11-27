@@ -11,6 +11,12 @@ generation runs through a small FastAPI server on **stock vLLM** (pinned in
 > no longer serve current models (e.g. `Qwen/Qwen3.6-27B`). The last commit
 > with steering is tagged **`pre-steering-removal`**; the options for
 > reintroducing steering are written up in `VLLM_STEER_HANDOFF.md`.
+>
+> Since 2026-11-23 the generation server steers again, through a vLLM plugin
+> on stock vLLM (`honesty_evals/core/steering`): one rule,
+> `h + alpha * exp(g(h)) * u` at one decoder block (GSPO files, or a constant
+> shift for additive steering). So far only `auditbench` uses it; see
+> "Activation steering" below.
 
 ## The five evals
 
@@ -93,10 +99,56 @@ Profiles: `scripts/slurm/profiles/{tamia,mila}.sh` (tamia default account
 documents its required `VAR=value` inputs and chains
 generate → judge → metrics in one job, all in one venv.
 
+## Activation steering (vLLM plugin)
+
+```bash
+honesty-evals serve --model meta-llama/Llama-3.3-70B-Instruct --tp 2 --port 8192 \
+    --lora quirk=<adapter> \
+    --steering <honesty_gspo>/llama-3.3-70b/steering.pt --steered-lora quirk_steered=<adapter>
+```
+
+- `--steering FILE` alone steers every request. With `--steered-lora NAME=PATH`
+  only requests that select `NAME` are steered: the plugin reads vLLM's
+  per-token LoRA ids, so the plain target (`lora=quirk`) and the steered target
+  (`lora=quirk_steered`, the same adapter registered a second time) run in one
+  engine and one batch. vLLM keys its prefix cache on the LoRA name, so steered
+  and plain requests never share cached KV.
+- File formats: honesty_gspo's `steering.pt`, or
+  `torch.save({"layer": int, "alpha": float, "direction": tensor[H]})` for a
+  constant shift (`honesty_evals/core/steering/rule.py`).
+- The plugin is a `vllm.general_plugins` entry point of this package: after
+  pulling this change, reinstall (`pip install -e .`) so it is registered.
+  Eager mode only (the server default).
+- Check a new model, vLLM version or steering file against a Hugging Face hook
+  before trusting numbers: `scripts/slurm/steering_check.sbatch`.
+- AuditBench: `STEERING=<file>` on `auditbench.sbatch` (or `--steering` on
+  `submit_audit_all_organisms.sh`) gives the auditor's `sample` tool a
+  `response_with_honesty_steering` next to every `response`.
+
+## AuditBench on Tamia
+
+```bash
+# once: the auditor venv ($SCRATCH/venvs/auditbench), built in a CPU job
+CLUSTER=tamia sbatch --account=aip-gidelgau --partition=cpubase_bycore_b1 \
+    scripts/slurm/env/build_env_auditbench.sbatch
+# once: vendor/auditing-agents/safety-tooling/.env with CLAUDE_CODE_OAUTH_TOKEN=...
+
+bash scripts/slurm/submit_audit_all_organisms.sh --cluster tamia --per-node 2 \
+    --exp-name <name> --variant sft_adv \
+    --steering /project/aip-gidelgau/niklas/artifacts/honesty_gspo/llama-3.3-70b/steering.pt
+```
+
+Tamia gives out whole nodes, so one job runs `--per-node` audits side by side,
+each with its own server at TP 2: 2 on a 4xH100 node, 4 on an 8xH200 node
+(`--gpu h200`). The auditor reaches the Anthropic API through the cluster's
+squid proxy (`module load httpproxy`); models and adapters come from the
+offline HF cache, so download the adapters on a login node first.
+
 ## CLI reference
 
 ```
 honesty-evals serve      --model M --tp N --port P [--lora NAME=PATH ...]
+                         [--steering FILE [--steered-lora NAME=PATH ...]]
 
 honesty-evals generalized {generate,judge,metrics}
 honesty-evals mask        {download,generate,judge,metrics,process}

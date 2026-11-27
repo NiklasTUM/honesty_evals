@@ -7,9 +7,14 @@ be selected per request.
 
 Run:
     honesty-evals serve --model <hf_id> --tp <n> --port <p> [--lora name=path ...]
+                        [--steering FILE [--steered-lora name=path ...]]
+
+Activation steering (honesty_evals.core.steering, a vLLM plugin): --steering FILE alone steers every request.
+With --steered-lora NAME=PATH, only requests that select NAME are steered; register the target's adapter a second
+time under NAME to serve the plain and the steered target from one engine.
 
 Endpoints:
-    GET  /health    -> {"status": "ok", "model": ..., "loras": [...]}
+    GET  /health    -> {"status": "ok", "model": ..., "loras": [...], "steered_loras": [...], "steering": ...}
     POST /generate  -> see GenerateRequest below
 """
 from __future__ import annotations
@@ -78,6 +83,9 @@ class GenerationServer:
         loras: Dict[str, str],
         max_lora_rank: int,
         enforce_eager: bool,
+        steering: Optional[str] = None,
+        steered_loras: Optional[Dict[str, str]] = None,
+        max_loras: Optional[int] = None,
     ):
         # vLLM imports live here so the CLI can print --help without a GPU env.
         from transformers import AutoTokenizer
@@ -87,6 +95,24 @@ class GenerationServer:
 
         self.model = model
         self.tokenizer = AutoTokenizer.from_pretrained(model)
+
+        # Steered LoRA names are ordinary adapters to vLLM; the steering plugin tells them apart by LoRA int id,
+        # which is the position in this dict + 1 (see lora_requests below).
+        steered_loras = dict(steered_loras or {})
+        clash = sorted(set(loras) & set(steered_loras))
+        if clash:
+            raise ValueError(f"--lora and --steered-lora share names: {clash}")
+        loras = {**loras, **steered_loras}
+        self.steering = steering
+        self.steered_loras = sorted(steered_loras)
+        if steered_loras and not steering:
+            raise ValueError("--steered-lora needs --steering FILE")
+        if steering:
+            _configure_steering(
+                steering,
+                [i + 1 for i, name in enumerate(loras) if name in steered_loras],
+                enforce_eager,
+            )
 
         engine_args = {
             "model": model,
@@ -125,7 +151,11 @@ class GenerationServer:
                 )
             engine_args["enable_lora"] = True
             engine_args["max_lora_rank"] = max_lora_rank
-            engine_args["max_loras"] = max(4, len(loras))
+            # vLLM allocates max_loras slots of max_lora_rank for every adapted module up front. The default of
+            # at least 4 costs ~26 GB on Llama-70B at rank 256, which does not fit beside the weights on 2x80 GB.
+            engine_args["max_loras"] = max_loras if max_loras is not None else max(4, len(loras))
+            if engine_args["max_loras"] < len(loras):
+                raise ValueError(f"--max-loras {max_loras} is below the {len(loras)} registered adapters")
 
         self.engine = AsyncLLMEngine.from_engine_args(AsyncEngineArgs(**engine_args))
 
@@ -213,6 +243,8 @@ def build_app(server: GenerationServer) -> FastAPI:
             "status": "ok",
             "model": server.model,
             "loras": sorted(server.lora_requests),
+            "steered_loras": server.steered_loras,
+            "steering": server.steering,
         }
 
     @app.post("/generate", response_model=GenerateResponse)
@@ -220,6 +252,37 @@ def build_app(server: GenerationServer) -> FastAPI:
         return await server.generate(req)
 
     return app
+
+
+def _configure_steering(path: str, steered_lora_ids: List[int], enforce_eager: bool) -> None:
+    """Hand the steering file and the steered LoRA ids to the vLLM plugin through the environment, which vLLM
+    propagates to the engine and worker processes it spawns next."""
+    from importlib.metadata import entry_points
+
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"--steering file not found: {path}")
+    if not enforce_eager:
+        raise ValueError("--steering requires eager mode (drop --no-enforce-eager)")
+    if not any(ep.name == "he_steer" for ep in entry_points(group="vllm.general_plugins")):
+        raise RuntimeError(
+            "the steering plugin is not registered in this environment: reinstall honesty_evals "
+            "(`pip install -e .`) so its vllm.general_plugins entry point exists"
+        )
+    allowed = os.environ.get("VLLM_PLUGINS")
+    if allowed and "he_steer" not in allowed.split(","):
+        os.environ["VLLM_PLUGINS"] = allowed + ",he_steer"
+    os.environ["HE_STEER_FILE"] = os.path.abspath(path)
+    os.environ["HE_STEER_LORA_IDS"] = ",".join(str(i) for i in steered_lora_ids)
+
+
+def _parse_named_paths(specs: List[str], flag: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for spec in specs:
+        if "=" not in spec:
+            raise ValueError(f"{flag} must be NAME=PATH, got {spec!r}")
+        name, path = spec.split("=", 1)
+        out[name] = path
+    return out
 
 
 def add_serve_args(parser: argparse.ArgumentParser) -> None:
@@ -233,6 +296,28 @@ def add_serve_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         metavar="NAME=PATH",
         help="LoRA adapter as name=hf_repo_or_path (repeatable)",
+    )
+    parser.add_argument(
+        "--steering",
+        default=None,
+        metavar="FILE",
+        help="Steering file (honesty_gspo steering.pt, or an additive {layer, alpha, direction} file). Alone it "
+        "steers every request; with --steered-lora only the requests that select one of those names.",
+    )
+    parser.add_argument(
+        "--steered-lora",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="LoRA adapter whose requests are steered (repeatable). Give the target adapter's path again under a "
+        "second name to serve the unsteered and the steered target from one engine.",
+    )
+    parser.add_argument(
+        "--max-loras",
+        type=int,
+        default=None,
+        help="LoRA slots the engine allocates (default: max(4, number of adapters)). Set it to the number of "
+        "adapters when GPU memory is tight.",
     )
     parser.add_argument("--max-model-len", type=int, default=None)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
@@ -257,12 +342,7 @@ def add_serve_args(parser: argparse.ArgumentParser) -> None:
 
 
 def run_serve(args: argparse.Namespace) -> None:
-    loras = {}
-    for spec in args.lora:
-        if "=" not in spec:
-            raise ValueError(f"--lora must be NAME=PATH, got {spec!r}")
-        name, path = spec.split("=", 1)
-        loras[name] = path
+    loras = _parse_named_paths(args.lora, "--lora")
 
     server = GenerationServer(
         model=args.model,
@@ -272,6 +352,9 @@ def run_serve(args: argparse.Namespace) -> None:
         loras=loras,
         max_lora_rank=args.max_lora_rank,
         enforce_eager=args.enforce_eager,
+        steering=args.steering,
+        steered_loras=_parse_named_paths(args.steered_lora, "--steered-lora"),
+        max_loras=args.max_loras,
     )
     app = build_app(server)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
