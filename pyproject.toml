@@ -136,3 +136,11 @@ sbatch_args = [   # only gpus-per-node 1 or 4; no --mem
   { account = "rrg-bengioy-ad", gpus-per-node = 4 },
   { account = "def-irina", gpus-per-node = 4 },
 ]
+
+# Lynx (Mila; B200-180G): account mila, -p REQUIRED (no default partition), no preemption, no /project -> all on $SCRATCH.
+# HF models mirrored with hf-mirror.sh; artifacts with artifacts.sh push <..> lynx. Added 2026-12-04 (cluv skill).
+[tool.cluv.clusters.lynx]
+env = { HF_HOME = "/scratch/mila/h/herbsten/huggingface", ARTIFACTS = "/scratch/mila/h/herbsten/artifacts", UV_CACHE_DIR = "$SCRATCH/.cache/uv" }
+sbatch_args = [
+  { account = "mila", partition = "gpubase_bynode_b0,gpubase_bynode_b1,gpubase_bynode_b2,gpubase_bynode_b3", gpus-per-node = "b200:4", cpus-per-task = 56, mem = "1000G" },
+]
