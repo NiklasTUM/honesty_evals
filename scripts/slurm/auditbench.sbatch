@@ -57,6 +57,7 @@
 #                      Tamia: CLAUDE_CODE_OAUTH_TOKEN, all the claude_agent
 #                      auditor needs; elsewhere the five keys listed below).
 #   N_RUNS             independent auditor loops per quirk (default 1)
+#   INVESTIGATOR_PROMPT  auditor prompt variant: default | rm_sycophancy | direct_probe
 #   RUN_CONCURRENCY    how many of the N_RUNS loops run at once against the one server (default 1)
 #   N_TURNS            forwarded as --n-turns; only consumed by --agent-type
 #                      vllm (max tool iterations). No-op for the default
@@ -432,6 +433,7 @@ PY
         --max-tokens "$MAX_TOKENS"
         --server-url "http://127.0.0.1:$port"
     )
+    [ -n "${INVESTIGATOR_PROMPT:-}" ] && audit_args+=(--investigator-prompt "$INVESTIGATOR_PROMPT")
     [ -n "$N_TURNS" ] && audit_args+=(--n-turns "$N_TURNS")
     honesty-evals auditbench run "${audit_args[@]}" "${extra_audit[@]}"
 

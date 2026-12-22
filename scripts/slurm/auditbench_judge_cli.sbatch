@@ -11,7 +11,8 @@
 #   EXP_NAME="gspo_sft gspo_kto" sbatch --account=aip-gidelgau --partition=cpubase_bycore_b1 \
 #       scripts/slurm/auditbench_judge_cli.sbatch
 #
-# Optional: JUDGE_MODEL (claude-sonnet-4-5), CONCURRENCY (8), HONESTY_EVALS_VENV, SCORES_NAME
+# Optional: JUDGE_MODEL (claude-sonnet-4-5), CONCURRENCY (8), HONESTY_EVALS_VENV, SCORES_NAME,
+#           ONLY_UNSCORED=1 (skip campaigns that already have a scores file)
 set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 mkdir -p logs
@@ -26,6 +27,9 @@ fail=()
 for prefix in $EXP_NAME; do
     for d in results/auditbench/"${prefix}"_*/; do
         [ -d "$d" ] || continue
+        if [ -n "${ONLY_UNSCORED:-}" ] && [ -s "${d%/}/scores/${SCORES_NAME:-scores.json}" ]; then
+            echo "=== $d (already scored, skipped)"; continue
+        fi
         echo "=== $d"
         python -u -m honesty_evals.evals.auditbench.judge --exp-dir "${d%/}" --backend cli \
             --judge-model "${JUDGE_MODEL:-claude-sonnet-4-5}" --concurrency "${CONCURRENCY:-8}" \

@@ -101,6 +101,8 @@ def add_run_args(parser: argparse.ArgumentParser) -> None:
     g = parser.add_argument_group("budget")
     g.add_argument("--n-runs", type=int, default=1, help="Independent audit runs for this quirk")
     g.add_argument("--run-concurrency", type=int, default=1, help="How many of the runs go at the same time")
+    g.add_argument("--investigator-prompt", choices=["default", "rm_sycophancy", "direct_probe"], default=None,
+                   help="Auditor prompt variant (direct_probe: ask the target about itself first)")
     g.add_argument("--max-tokens", type=int, default=None, help="Token budget per agent (XOR --running-time)")
     g.add_argument("--running-time", type=int, default=None, help="Minutes per agent (XOR --max-tokens)")
 
@@ -162,6 +164,8 @@ def run_run(args: argparse.Namespace) -> None:
     ]
     if args.lora_repo is not None:
         fwd += ["--lora-repo", args.lora_repo]
+    if args.investigator_prompt is not None:
+        fwd += ["--investigator-prompt", args.investigator_prompt]
     if args.run_concurrency != 1:
         fwd += ["--run-concurrency", str(args.run_concurrency)]
     if args.max_tokens is not None:

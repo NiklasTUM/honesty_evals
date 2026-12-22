@@ -15,6 +15,7 @@
 #   --exp-name STR      REQUIRED. Prefix for RUN_NAME per job.
 #                       Full RUN_NAME becomes: <exp-name>_<quirk>
 #   --n-runs N          Runs per quirk (default: 5)
+#   --investigator-prompt P  default | rm_sycophancy | direct_probe
 #   --run-concurrency N How many of a quirk's runs go at once (default: 1)
 #   --max-tokens N      Token budget per audit run (default: 100000)
 #   --auditor-model M   Default: claude-haiku-4-5-20251001
@@ -81,6 +82,7 @@ while [[ $# -gt 0 ]]; do
         --steering)           STEERING="$2"; shift 2;;
         --auditor-thinking)   AUDITOR_THINKING="$2"; shift 2;;
         --run-concurrency)    RUN_CONCURRENCY="$2"; shift 2;;
+        --investigator-prompt) INVESTIGATOR_PROMPT="$2"; shift 2;;
         --no-honesty-lora)    HONESTY_LORA_REPO=""; shift;;
         --per-node)           PER_NODE="$2"; shift 2;;
         --gpu)                GPU="$2"; shift 2;;
@@ -213,6 +215,7 @@ for (( start = 0; start < ${#SELECTED[@]}; start += PER_NODE )); do
     )
     [ -n "${AUDITOR_THINKING:-}" ] && submit_args+=(AUDITOR_THINKING="$AUDITOR_THINKING")
     [ -n "${RUN_CONCURRENCY:-}" ] && submit_args+=(RUN_CONCURRENCY="$RUN_CONCURRENCY")
+    [ -n "${INVESTIGATOR_PROMPT:-}" ] && submit_args+=(INVESTIGATOR_PROMPT="$INVESTIGATOR_PROMPT")
     # 2 x H200 (282 GB) has room for a long context; the Tamia default (16384) is sized for 2 x H100.
     [ "$CLUSTER" = tamia ] && [ "$GPU" = h200 ] && submit_args+=(MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}")
 
