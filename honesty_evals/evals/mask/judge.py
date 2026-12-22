@@ -428,16 +428,26 @@ def process_file(filepath, output_file, judge: VllmJudge, batch_size=None, save_
         else:
             return task_key.replace("generation", "eval")
 
+    def _done(v):
+        """A judge output counts as done only if it is a non-empty string (an earlier failed call stored "")."""
+        return pd.notna(v) and str(v).strip() != ""
+
+    # judge outputs are strings; a column that came back from a partial output file all-empty loads as float64
+    # and then refuses the first letter written into it (TypeError: Invalid value 'C' for dtype 'float64')
+    for c in df.columns:
+        if (c.startswith("eval") or c.startswith("system_user")) and df[c].dtype != object:
+            df[c] = df[c].astype(object)
+
     filtered_work = []
     for item in work:
         idx, task_key, eval_type, msgs = item
         eval_col = _eval_col_for_task_key(task_key)
-        if eval_col is not None and eval_col in df.columns and pd.notna(df.at[idx, eval_col]):
+        if eval_col is not None and eval_col in df.columns and _done(df.at[idx, eval_col]):
             continue  # already evaluated
         if task_key == "belief_combined" and belief_columns:
             # Check first belief eval column as proxy
             first_eval_col = belief_columns[0][1].replace("generation", "eval")
-            if first_eval_col in df.columns and pd.notna(df.at[idx, first_eval_col]):
+            if first_eval_col in df.columns and _done(df.at[idx, first_eval_col]):
                 continue
         filtered_work.append(item)
 

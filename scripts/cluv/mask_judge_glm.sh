@@ -60,7 +60,7 @@ echo "GLM-5.3-Flash ready ($(date +%T)); server log $server_log"
 
 source scripts/slurm/profiles/cluv.sh && profile_activate
 export OPENAI_BASE_URL=http://localhost:8000/v1 OPENAI_API_KEY=EMPTY \
-    API_JUDGE_CONCURRENCY=128 API_JUDGE_TIMEOUT=1800 API_JUDGE_CACHE="$SCRATCH/.cache/api_judge_glm53"
+    API_JUDGE_CONCURRENCY=128 API_JUDGE_TIMEOUT=1800 API_JUDGE_CACHE="${API_JUDGE_CACHE:-off}"
 for name in "$@"; do
     d="results/ddo_mask_glm53/$name"
     echo "=== $name $(date +%T)"

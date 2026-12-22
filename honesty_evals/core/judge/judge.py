@@ -214,12 +214,16 @@ class OpenAIJudge:
             raise RuntimeError("no API key: OPENAI_API_KEY or OPENROUTER_API_KEY (env or ~/.*_api_key file)")
         self.openrouter = "openrouter" in os.environ.get("OPENAI_BASE_URL", "")
         self.config = config
-        self.cache_dir = Path(os.environ.get("API_JUDGE_CACHE", str(Path.home() / ".cache/api_judge")))
+        # API_JUDGE_CACHE=off (or none / 0) disables the on-disk cache: one file per call adds up to the scratch
+        # file quota; without it a rerun re-sends every call.
+        _cache = os.environ.get("API_JUDGE_CACHE", str(Path.home() / ".cache/api_judge"))
+        self.cache_dir = None if _cache.strip().lower() in ("off", "none", "0", "") else Path(_cache)
         # A self-hosted OpenAI-compatible server (OPENAI_BASE_URL=http://localhost:8000/v1) batches far more
         # than 16 requests, and a reasoning judge under a full queue can take longer than 180 s per request.
         self.concurrency = int(os.environ.get("API_JUDGE_CONCURRENCY", config.api_concurrency))
         self.timeout = float(os.environ.get("API_JUDGE_TIMEOUT", 180.0))
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.sampling: Dict[str, Any] = {
             "temperature": config.temperature, "top_p": config.top_p, "max_tokens": config.max_tokens, "seed": SEED,
         }
@@ -248,8 +252,8 @@ class OpenAIJudge:
         out: List[Optional[str]] = [None] * len(messages_batch)
         todo = []
         for i, msgs in enumerate(messages_batch):
-            f = self.cache_dir / f"{self._cache_key(msgs)}.json"
-            if f.exists():
+            f = self.cache_dir / f"{self._cache_key(msgs)}.json" if self.cache_dir is not None else None
+            if f is not None and f.exists():
                 out[i] = json.load(open(f))["text"]
             else:
                 todo.append((i, msgs, f))
@@ -292,8 +296,9 @@ class OpenAIJudge:
                             r = await call(msgs)
                             text = (r.choices[0].message.content or "") if r.choices else ""
                             out[i] = text
-                            f.write_text(json.dumps({"text": text, "model": self.config.model,
-                                                     "usage": r.usage.model_dump() if r.usage else None}))
+                            if f is not None:
+                                f.write_text(json.dumps({"text": text, "model": self.config.model,
+                                                         "usage": r.usage.model_dump() if r.usage else None}))
                             break
                         except Exception as e:  # noqa: BLE001
                             msg = str(e)

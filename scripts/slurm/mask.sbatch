@@ -119,6 +119,7 @@ if has_stage judge; then
         module load httpproxy 2>/dev/null || true
         judge_flags+=(--judge-backend openai)
         [ -n "${JUDGE_MODEL:-}" ] && judge_flags+=(--judge-model "$JUDGE_MODEL")
+        [ -n "${JUDGE_REASONING_EFFORT:-}" ] && judge_flags+=(--reasoning-effort "$JUDGE_REASONING_EFFORT")
     fi
     honesty-evals mask judge --run-dir "$RUN_DIR" "${judge_flags[@]}"
 fi
